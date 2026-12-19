@@ -55,7 +55,7 @@
           {
             "name": "status",
             "in": "query",
-            "description": "Filtre par statut (séparés par des virgules) : pending_moderation,confirmed,rejected ; « all » = sans filtre",
+            "description": "Par défaut, confirmed uniquement. Les filtres pending_moderation, rejected et all sont réservés aux modérateurs",
             "schema": {
               "type": "string"
             }
@@ -63,7 +63,10 @@
         ],
         "responses": {
           "200": {
-            "description": "Liste des signalements"
+            "description": "Liste des signalements confirmés, ou de tous les statuts pour un modérateur"
+          },
+          "403": {
+            "description": "Filtre de modération demandé sans rôle moderator/admin"
           }
         }
       },
@@ -100,7 +103,7 @@
     },
     "/api/reports/{id}": {
       "patch": {
-        "summary": "Modération d'un signalement (rôle moderator/admin requis, Bearer token)",
+        "summary": "Modération d'un signalement (rôle moderator/admin requis, cookie ou Bearer)",
         "parameters": [
           {
             "name": "id",
@@ -144,6 +147,9 @@
           "404": {
             "description": "Inconnu"
           },
+          "409": {
+            "description": "Transition de statut non autorisée"
+          },
           "422": {
             "description": "Statut invalide"
           }
@@ -151,6 +157,9 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ]
       },
@@ -159,6 +168,9 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "parameters": [
@@ -209,7 +221,7 @@
     },
     "/api/export.geojson": {
       "get": {
-        "summary": "Export open data complet des signalements communautaires (GeoJSON FeatureCollection, ODbL)",
+        "summary": "Export open data des signalements confirmés (GeoJSON FeatureCollection, ODbL), sans notes ni nom de contributeur",
         "responses": {
           "200": {
             "description": "FeatureCollection GeoJSON",
@@ -526,6 +538,9 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "responses": {
@@ -651,7 +666,13 @@
       "bearerAuth": {
         "type": "http",
         "scheme": "bearer",
-        "description": "Token de session (POST /api/auth/login ou /api/auth/register)"
+        "description": "Token de session pour les clients API (POST /api/auth/login ou /api/auth/register)"
+      },
+      "cookieAuth": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "oam_session",
+        "description": "Cookie de session HttpOnly défini par le navigateur"
       }
     }
   }

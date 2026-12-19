@@ -53,7 +53,7 @@
     },
     "photoUrl": {
       "type": "string",
-      "description": "URL d'une photo de l'observation (hébergée par le contributeur).",
+      "description": "URL d'une photo uploadée par le serveur OpenAgriMap (/uploads/<fichier>).",
       "maxLength": 500
     },
     "reporter": {

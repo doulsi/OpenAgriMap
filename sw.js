@@ -5,13 +5,14 @@
  */
 "use strict";
 
-const CACHE_VERSION = "openagrimap-v1";
+const CACHE_VERSION = "openagrimap-v2";
 const APP_SHELL = [
   "./",
   "./index.html",
   "./css/styles.css",
   "./js/app.js",
   "./js/api-client.js",
+  "./js/culture-codes.js",
   "./js/data-sources.js",
   "./js/mock-parcels.js",
   "./js/outbreak-engine.js",
@@ -41,6 +42,9 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
 
   if (url.pathname.startsWith("/api/")) {
+    const status = url.searchParams.get("status");
+    const isPublicReports = url.pathname === "/api/reports" && (!status || status === "confirmed");
+    if (!isPublicReports && url.pathname !== "/api/health") return;
     // network-first for API calls (fresh data), cache fallback when offline
     event.respondWith(
       fetch(event.request).then((res) => {
@@ -49,7 +53,10 @@ self.addEventListener("fetch", (event) => {
           caches.open(CACHE_VERSION).then((cache) => cache.put(event.request, clone));
         }
         return res;
-      }).catch(() => caches.match(event.request))
+      }).catch(() => caches.match(event.request).then((cached) => cached || new Response(
+        JSON.stringify({ error: "offline" }),
+        { status: 503, headers: { "Content-Type": "application/json; charset=utf-8" } }
+      )))
     );
     return;
   }

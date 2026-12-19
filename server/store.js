@@ -1,14 +1,16 @@
 /**
  * OpenAgriMap - Report store.
  * Default: JSON file persistence (zero-dependency, swap for PostgreSQL/PostGIS later).
- * Seeds itself with the bundled mock reports on first run so the map is never empty.
+ * Community reports start empty; only explicitly bundled demo layers are seeded.
  */
 "use strict";
 
 const fs = require("fs");
 const path = require("path");
 
-const DEFAULT_DATA_FILE = path.join(__dirname, "..", "data", "reports.json");
+const DEFAULT_DATA_FILE = process.env.DATA_FILE
+  ? path.resolve(process.env.DATA_FILE)
+  : path.join(__dirname, "..", "data", "reports.json");
 
 // Moderation state machine for community reports.
 // Intended workflow:
@@ -196,6 +198,13 @@ class ReportStore {
     }
     const record = this.reports.find((r) => r.id === id);
     if (!record) return null;
+    if (record.status === status) return record;
+    const allowed = REPORT_STATUS_TRANSITIONS[record.status] || [];
+    if (!allowed.includes(status)) {
+      const err = new Error(`invalid status transition: ${record.status} -> ${status}`);
+      err.code = "BAD_TRANSITION";
+      throw err;
+    }
     record.status = status;
     this.persist();
     return record;
@@ -210,7 +219,9 @@ class ReportStore {
   reportsForParcel(parcel) {
     if (!parcel || !parcel.coords) return [];
     const ring = parcel.coords;
-    return this.reports.filter((r) => r.origin === "community" && pointInPolygon([r.location.lng, r.location.lat], ring));
+    return this.reports.filter((r) =>
+      r.origin === "community" && r.status === "confirmed" && pointInPolygon([r.location.lng, r.location.lat], ring)
+    );
   }
 
   /** P2 réputation (style Waze) : nombre de signalements confirmés par contributeur. */

@@ -19,7 +19,7 @@ visiteur de **créer un signalement sanitaire réel depuis l'interface** (bouton
 │   "Signaler")│ ───────────────────────────────────────▶ │  (store persistant)   │
 └──────────────┘                                          └───────────────────────┘
         ▲                                                          │
-        │   GET /api/reports?bbox=…&status=pending_moderation,confirmed   │ PATCH/DELETE (moderator)
+        │   GET /api/reports?bbox=…&status=confirmed                     │ PATCH/DELETE (moderator)
         └──────────────────────────────────────────────────────────────┘
                   │
                   ▼
@@ -35,7 +35,7 @@ visiteur de **créer un signalement sanitaire réel depuis l'interface** (bouton
   **Les signalements anonymes sont refusés (422)** : `reporter.displayName` obligatoire.
 - **Record stocké** (ajouté par le serveur) : `id` (`rep-NNN`), `submittedAt`,
   `status` (`pending_moderation` à la création), `origin: "community"`, et
-  `userId` si un compte authentifié (Bearer) a soumis le signalement.
+  `userId` si un compte authentifié (cookie de session ou Bearer) a soumis le signalement.
 
 ## 3. API (voir `docs/openapi.json`, servie sur `/api/openapi.json`)
 
@@ -50,8 +50,8 @@ visiteur de **créer un signalement sanitaire réel depuis l'interface** (bouton
 | POST | `/api/uploads/photo` | non (rate-limiter) | upload photo base64 (png/jpeg/webp/gif, ≤ 2 Mo) → `{ url: /uploads/… }` |
 | GET | `/uploads/:file` | non | sert les photos uploadées |
 | GET | `/api/reporters/:name/reputation` | non | nb de signalements confirmés + niveau (gamification) |
-| GET | `/api/export.geojson` | non | export ODbL de tous les signalements communautaires |
-| POST | `/api/auth/register` / `login` / `logout`, GET `/api/me` | — | comptes P1 (scrypt + token bearer, 1er inscrit = admin) |
+| GET | `/api/export.geojson` | non | export ODbL des signalements confirmés, sans notes ni nom de contributeur |
+| POST | `/api/auth/register` / `login` / `logout`, GET `/api/me` | — | comptes P1 (scrypt + cookie HttpOnly ; Bearer compatible ; admin initialisé par configuration) |
 
 ## 4. Anti-abus (endpoint ouvert)
 
@@ -62,14 +62,16 @@ visiteur de **créer un signalement sanitaire réel depuis l'interface** (bouton
 3. **Anonymat refusé** : 422 sans `reporter.displayName`.
 4. **Modération** : tout signalement naît `pending_moderation` ; seuls les
    moderators/admins peuvent confirmer/rejeter (sinon 401/403). La carte publique
-   ne demande que `status=pending_moderation,confirmed` (les `rejected` restent
-   dans l'API/export mais hors carte).
+   et l'export ne demandent que `status=confirmed`. Les filtres `pending_moderation`,
+   `rejected` et `all` de l'API sont réservés aux modérateurs.
 5. **Suppression** : propriétaire authentifié ou modérateur (DELETE).
 
 ## 5. Stockage
 
 - **Prototype zero-dependency** : `server/store.js` persiste en JSON
   (`data/reports.json`, écriture atomique tmp+rename) ; photos dans `data/uploads/`.
+  `DATA_FILE`, `DATA_DIR` et `UPLOADS_DIR` permettent d'utiliser un volume persistant ;
+  les fichiers `data/`, `server/` et les autres fichiers non publics ne sont pas servis.
 - **Cible production** : `server/schema.sql` (PostgreSQL + PostGIS, table
   `observations` avec `geom GEOMETRY(POINT, 4326)`, `status`, `user_id`, rôles
   `contributor|moderator|admin`). La migration M1–M3 consiste à brancher
@@ -82,11 +84,11 @@ visiteur de **créer un signalement sanitaire réel depuis l'interface** (bouton
   obligatoire**, coordonnées (bouton GPS), notes, **photo**.
 - `js/api-client.js` : `uploadPhoto(file)` (FileReader → data URL →
   `POST /api/uploads/photo`), puis `submitReport(observation)` avec `photoUrl` ;
-  le token P1 (`localStorage`) est envoyé en `Authorization: Bearer` quand présent.
+  la session utilise un cookie `HttpOnly`, sans jeton dans `localStorage`.
 - Le signalement apparaît immédiatement en local (`OutbreakEngine.addReport`),
   puis est rechargé depuis l'API au prochain `moveend`
-  (`GET /api/reports?bbox=…&status=pending_moderation,confirmed`), fusionné avec
-  les signalements locaux non encore persistés.
+  (`GET /api/reports?bbox=…&status=confirmed`). Les erreurs HTTP sont affichées ;
+  seules les erreurs réseau alimentent une file d'attente locale synchronisée au retour du réseau.
 - Popups : photo, note, sévérité, distance, **badge de modération**
   (⏳ en attente / ✔ confirmé).
 

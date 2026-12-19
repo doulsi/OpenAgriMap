@@ -13,10 +13,16 @@ const { createServer } = require("./server");
 const { ReportStore } = require("./store");
 const { validateObservation, loadSchema } = require("./validator");
 
+const TEST_ADMIN = {
+  email: "admin@example.fr",
+  password: "motdepasse-solide",
+  displayName: "Admin"
+};
+
 function startTestServer(opts = {}) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagrimap-"));
   const store = new ReportStore(path.join(tmpDir, "reports.json"));
-  const server = createServer({ store, schema: loadSchema(), ...opts });
+  const server = createServer({ store, schema: loadSchema(), admin: TEST_ADMIN, ...opts });
   return new Promise((resolve) => {
     server.listen(0, "127.0.0.1", () => {
       resolve({ server, base: `http://127.0.0.1:${server.address().port}` });
@@ -30,6 +36,27 @@ async function registerUser(base, email, displayName) {
     body: JSON.stringify({ email, password: "motdepasse-solide", displayName })
   });
   return { status: res.status, body: await res.json() };
+}
+
+async function loginUser(base, email, password = TEST_ADMIN.password) {
+  const res = await fetch(`${base}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password })
+  });
+  return { status: res.status, body: await res.json(), headers: res.headers };
+}
+
+async function confirmReport(base, report) {
+  const admin = await loginUser(base, TEST_ADMIN.email);
+  assert.equal(admin.status, 200);
+  const res = await fetch(`${base}/api/reports/${report.id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${admin.body.token}` },
+    body: JSON.stringify({ status: "confirmed" })
+  });
+  assert.equal(res.status, 200);
+  return res.json();
 }
 
 async function postReport(base, observation, token) {
@@ -118,18 +145,25 @@ test("POST /api/reports rejects invalid JSON (400)", async (t) => {
   assert.equal(res.status, 400);
 });
 
-test("GET /api/reports lists stored reports and supports bbox filtering", async (t) => {
+test("GET /api/reports lists confirmed reports and supports bbox filtering", async (t) => {
   const { server, base } = await startTestServer();
   t.after(() => server.close());
 
-  await fetch(`${base}/api/reports`, {
+  const created = await (await fetch(`${base}/api/reports`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(VALID_OBSERVATION)
-  });
+  })).json();
+  const pending = await fetch(`${base}/api/reports`);
+  assert.equal(pending.status, 200);
+  assert.equal((await pending.json()).count, 0);
+  const forbidden = await fetch(`${base}/api/reports?status=pending_moderation`);
+  assert.equal(forbidden.status, 403);
+  await confirmReport(base, created);
 
   const all = await (await fetch(`${base}/api/reports`)).json();
   assert.ok(all.count >= 1);
+  assert.equal(all.reports[0].userId, undefined);
 
   const near = await (await fetch(`${base}/api/reports?bbox=-1,47,0,48`)).json();
   assert.ok(near.reports.every((r) => r.location.lat >= 47 && r.location.lat <= 48));
@@ -152,6 +186,8 @@ test("GET / serves the frontend index.html", async (t) => {
   assert.equal(res.status, 200);
   const html = await res.text();
   assert.ok(html.includes("OpenAgriMap"));
+  assert.ok(!html.includes("17 jardiniers"));
+  assert.match(html, /id="activeMildewCount">0</);
 });
 
 test("GET /api/proxy/:source rejects unknown sources (404)", async (t) => {
@@ -184,11 +220,12 @@ test("P6: /api/openapi.json serves a valid OpenAPI spec and /api/export.geojson 
   const { server, base } = await startTestServer();
   t.after(() => server.close());
 
-  await fetch(`${base}/api/reports`, {
+  const created = await (await fetch(`${base}/api/reports`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(VALID_OBSERVATION)
-  });
+  })).json();
+  await confirmReport(base, created);
 
   const spec = await (await fetch(`${base}/api/openapi.json`)).json();
   assert.equal(spec.openapi, "3.0.3");
@@ -200,12 +237,13 @@ test("P6: /api/openapi.json serves a valid OpenAPI spec and /api/export.geojson 
   const fc = await res.json();
   assert.equal(fc.type, "FeatureCollection");
   assert.match(fc.license, /odbl/);
-  const mine = fc.features.find((f) => f.id && f.properties.reporter === "Jean-Paul D.");
-  assert.ok(mine, "exported feature for the submitted report");
+  const mine = fc.features.find((f) => f.id === created.id);
+  assert.ok(mine, "exported feature for the confirmed report");
   assert.deepEqual(mine.geometry.coordinates, [VALID_OBSERVATION.location.lng, VALID_OBSERVATION.location.lat]);
   assert.equal(mine.properties.license, "ODbL-1.0");
-  // seeded (non-community) reports must NOT be exported
-  assert.ok(fc.features.every((f) => f.properties.status === "pending_moderation" || f.id.startsWith("rep-")));
+  assert.equal(mine.properties.status, "confirmed");
+  assert.equal(mine.properties.reporter, undefined);
+  assert.equal(mine.properties.notes, undefined);
 });
 
 test("P1 accounts: register/login/me/logout + authenticated report carries userId", async (t) => {
@@ -224,7 +262,7 @@ test("P1 accounts: register/login/me/logout + authenticated report carries userI
   })).json();
   assert.equal(reg.status, undefined); // 201 body
   assert.ok(reg.token);
-  assert.equal(reg.user.role, "admin"); // first user is admin
+  assert.equal(reg.user.role, "contributor");
   assert.equal(reg.user.email, "agri@example.fr");
 
   const dup = await fetch(`${base}/api/auth/register`, {
@@ -273,9 +311,10 @@ test("§3.5 fiche parcelle: GET /api/parcels/:id returns history + contained com
 
   // submit a report inside RPG-FR-001's polygon and check it appears in recentReports
   const inside = { ...VALID_OBSERVATION, location: { lat: 47.246, lng: -0.01 } };
-  await fetch(`${base}/api/reports`, {
+  const insideReport = await (await fetch(`${base}/api/reports`, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(inside)
-  });
+  })).json();
+  await confirmReport(base, insideReport);
   const parcel2 = await (await fetch(`${base}/api/parcels/RPG-FR-001`)).json();
   assert.ok(parcel2.recentReports.some((r) => r.bioaggressor === "mildew" && r.reporter === "Jean-Paul D."));
 });
@@ -288,10 +327,11 @@ test("§3.2-3 voisinage: /api/neighborhood flags apiaries <3km when spray risk e
   assert.equal(bad.status, 422);
 
   // submit a real report near the apiary first (no more seeded reports)
-  await fetch(`${base}/api/reports`, {
+  const nearbyReport = await (await fetch(`${base}/api/reports`, {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ ...VALID_OBSERVATION, location: { lat: 47.26, lng: -0.08 } })
-  });
+  })).json();
+  await confirmReport(base, nearbyReport);
   // query at the seeded apiary location (47.252,-0.02) so it is within 3 km
   const nb = await (await fetch(`${base}/api/neighborhood?lat=47.252&lng=-0.02&radiusKm=15`)).json();
   assert.ok(nb.apiariesWithin3km.length >= 1, "at least one apiary within 3 km");
@@ -304,10 +344,11 @@ test("§3.2-4 benchmark: /api/benchmark aggregates pressure by aggressor and yie
   const { server, base } = await startTestServer();
   t.after(() => server.close());
 
-  await fetch(`${base}/api/reports`, {
+  const benchmarkReport = await (await fetch(`${base}/api/reports`, {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify(VALID_OBSERVATION)
-  });
+  })).json();
+  await confirmReport(base, benchmarkReport);
   const bm = await (await fetch(`${base}/api/benchmark?lat=47.25&lng=-0.01&radiusKm=30`)).json();
   assert.equal(bm.radiusKm, 30);
   assert.ok(bm.reportsInTerritory >= 1);
@@ -404,7 +445,7 @@ test("PATCH /api/reports/:id moderates a report (admin only) and reputation coun
   });
   assert.equal(anon.status, 401);
 
-  const admin = (await registerUser(base, "admin@example.fr", "Admin")).body; // first user = admin
+  const admin = (await loginUser(base, TEST_ADMIN.email)).body;
   const contributor = (await registerUser(base, "contrib@example.fr", "Contrib")).body;
   assert.equal(admin.user.role, "admin");
   assert.equal(contributor.user.role, "contributor");
@@ -440,7 +481,9 @@ test("PATCH /api/reports/:id moderates a report (admin only) and reputation coun
   // status filter on the public listing
   const all = await (await fetch(`${base}/api/reports`)).json();
   assert.ok(all.reports.some((r) => r.id === created.id));
-  const pendingOnly = await (await fetch(`${base}/api/reports?status=pending_moderation`)).json();
+  const pendingOnly = await (await fetch(`${base}/api/reports?status=pending_moderation`, {
+    headers: { Authorization: `Bearer ${admin.token}` }
+  })).json();
   assert.ok(!pendingOnly.reports.some((r) => r.id === created.id));
 
   const rep = await (await fetch(`${base}/api/reporters/${encodeURIComponent("Jean-Paul D.")}/reputation`)).json();
@@ -456,7 +499,7 @@ test("open contribution: moderation queue is admin-only and lists pending report
   const anon = await fetch(`${base}/api/moderation/queue`);
   assert.equal(anon.status, 401);
 
-  const admin = (await registerUser(base, "admin@example.fr", "Admin")).body; // first user = admin
+  const admin = (await loginUser(base, TEST_ADMIN.email)).body;
   const contributor = (await registerUser(base, "contrib@example.fr", "Contrib")).body;
   assert.equal(admin.user.role, "admin");
   assert.equal(contributor.user.role, "contributor");
@@ -473,7 +516,7 @@ test("DELETE /api/reports/:id — owner or moderator only", async (t) => {
   const { server, base } = await startTestServer();
   t.after(() => server.close());
 
-  const owner = (await registerUser(base, "owner@example.fr", "Owner")).body; // first user = admin AND owner
+  const owner = (await registerUser(base, "owner@example.fr", "Owner")).body;
   const other = (await registerUser(base, "other@example.fr", "Other")).body;
 
   const created = await (await postReport(base, VALID_OBSERVATION, owner.token)).json();
@@ -563,6 +606,116 @@ test("gamification P5: reputation endpoint returns the level (Graine -> Jardinie
   assert.equal(rep.level.name, "Graine");
 });
 
+test("public accounts are contributors and session cookies are HttpOnly", async (t) => {
+  const { server, base } = await startTestServer({ admin: null });
+  t.after(() => server.close());
+
+  const registration = await fetch(`${base}/api/auth/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: "cookie@example.fr", password: "motdepasse-solide", displayName: "Cookie User" })
+  });
+  assert.equal(registration.status, 201);
+  const body = await registration.json();
+  assert.equal(body.user.role, "contributor");
+  const cookie = registration.headers.get("set-cookie");
+  assert.match(cookie, /HttpOnly/);
+  assert.match(cookie, /SameSite=Lax/);
+
+  const me = await fetch(`${base}/api/me`, { headers: { Cookie: `oam_session=${body.token}` } });
+  assert.equal(me.status, 200);
+  const logout = await fetch(`${base}/api/auth/logout`, { method: "POST", headers: { Cookie: `oam_session=${body.token}` } });
+  assert.equal(logout.status, 204);
+  assert.match(logout.headers.get("set-cookie"), /Max-Age=0/);
+  const afterLogout = await fetch(`${base}/api/me`, { headers: { Cookie: `oam_session=${body.token}` } });
+  assert.equal(afterLogout.status, 401);
+});
+
+test("private server and data files are not publicly served", async (t) => {
+  const { server, base } = await startTestServer();
+  t.after(() => server.close());
+
+  for (const pathname of ["/server/auth.js", "/package.json", "/data/reports.json"]) {
+    const res = await fetch(`${base}${pathname}`);
+    assert.equal(res.status, 404, pathname);
+  }
+  const frontend = await fetch(`${base}/js/app.js`);
+  assert.equal(frontend.status, 200);
+});
+
+test("cookie-authenticated mutations reject cross-origin requests", async (t) => {
+  const { server, base } = await startTestServer();
+  t.after(() => server.close());
+
+  const registration = await fetch(`${base}/api/auth/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: "origin@example.fr", password: "motdepasse-solide", displayName: "Origin User" })
+  });
+  const body = await registration.json();
+  const cookie = `oam_session=${body.token}`;
+  const crossOrigin = await fetch(`${base}/api/reports`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookie, Origin: "https://evil.example" },
+    body: JSON.stringify(VALID_OBSERVATION)
+  });
+  assert.equal(crossOrigin.status, 403);
+
+  const sameOrigin = await fetch(`${base}/api/reports`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookie, Origin: base },
+    body: JSON.stringify({ ...VALID_OBSERVATION, crop: "Culture same origin" })
+  });
+  assert.equal(sameOrigin.status, 201);
+});
+
+test("photo bytes must match the declared image type", async (t) => {
+  const { server, base } = await startTestServer();
+  t.after(() => server.close());
+
+  const res = await fetch(`${base}/api/uploads/photo`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ dataUrl: `data:image/png;base64,${Buffer.from("not a png").toString("base64")}` })
+  });
+  assert.equal(res.status, 422);
+});
+
+test("authentication endpoints are rate limited", async (t) => {
+  const { server, base } = await startTestServer({
+    rateLimits: { authPerIp: { windowMs: 60 * 1000, max: 2 } }
+  });
+  t.after(() => server.close());
+
+  for (let index = 0; index < 2; index += 1) {
+    const res = await fetch(`${base}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "nobody@example.fr", password: "wrong-password" })
+    });
+    assert.equal(res.status, 401);
+  }
+  const limited = await fetch(`${base}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: "nobody@example.fr", password: "wrong-password" })
+  });
+  assert.equal(limited.status, 429);
+  assert.ok(Number(limited.headers.get("retry-after")) > 0);
+});
+
+test("reports reject external photo URLs", async (t) => {
+  const { server, base } = await startTestServer();
+  t.after(() => server.close());
+
+  const res = await fetch(`${base}/api/reports`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...VALID_OBSERVATION, photoUrl: "https://example.invalid/photo.jpg" })
+  });
+  assert.equal(res.status, 422);
+});
+
 test("report status machine: documented transitions work, unknown statuses are rejected", async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagrimap-"));
   const store = new ReportStore(path.join(tmpDir, "reports.json"));
@@ -571,15 +724,12 @@ test("report status machine: documented transitions work, unknown statuses are r
   const rec = store.add(VALID_OBSERVATION);
   assert.equal(rec.status, "pending_moderation");
 
-  // every intended transition is currently accepted (setStatus stays permissive)
-  for (const [from, targets] of Object.entries(REPORT_STATUS_TRANSITIONS)) {
-    store.setStatus(rec.id, from);
-    for (const to of targets) {
-      const updated = store.setStatus(rec.id, to);
-      assert.equal(updated.status, to);
-    }
-  }
-
+  assert.deepEqual(REPORT_STATUS_TRANSITIONS.pending_moderation, ["confirmed", "rejected"]);
+  store.setStatus(rec.id, "confirmed");
+  assert.throws(() => store.setStatus(rec.id, "pending_moderation"), /invalid status transition/);
+  store.setStatus(rec.id, "rejected");
+  store.setStatus(rec.id, "pending_moderation");
+  assert.equal(store.setStatus(rec.id, "rejected").status, "rejected");
   assert.throws(() => store.setStatus(rec.id, "bogus"), /invalid status/);
   assert.equal(store.setStatus("rep-nope", "confirmed"), null);
   assert.deepEqual(REPORT_STATUSES.slice().sort(), ["confirmed", "pending_moderation", "rejected"].sort());
