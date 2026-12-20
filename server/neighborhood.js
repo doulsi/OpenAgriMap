@@ -24,14 +24,14 @@ const DRIFT_SENSITIVE_CROPS = ["bio", "miel", "vigne", "verger", "légume"];
 
 function neighborhoodRisk(lat, lng, reports, apiaries, livestock, radiusKm = 10) {
   const active = reports.filter(
-    (r) => r.origin !== "seed" ? r.status !== "rejected" : true
+    (r) => r.origin === "seed" || r.status === "confirmed"
   );
   const nearby = active
     .map((r) => ({ ...r, distanceKm: haversineKm(lat, lng, r.location.lat, r.location.lng) }))
     .filter((r) => r.distanceKm <= radiusKm)
     .sort((a, b) => a.distanceKm - b.distanceKm);
 
-  const sprayRisk = nearby.filter((r) => r.status === "confirmed" || r.status === "pending_moderation");
+  const sprayRisk = nearby.filter((r) => r.status === "confirmed");
   const sensitive = sprayRisk.filter((r) =>
     DRIFT_SENSITIVE_CROPS.some((k) => (r.crop || "").toLowerCase().includes(k))
   );
@@ -64,6 +64,7 @@ function neighborhoodRisk(lat, lng, reports, apiaries, livestock, radiusKm = 10)
  */
 function territoryBenchmark(lat, lng, reports, parcels, radiusKm = 10) {
   const nearby = reports
+    .filter((r) => r.origin === "seed" || r.status === "confirmed")
     .map((r) => ({ ...r, distanceKm: haversineKm(lat, lng, r.location.lat, r.location.lng) }))
     .filter((r) => r.distanceKm <= radiusKm);
 

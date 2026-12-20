@@ -10,7 +10,7 @@ Document de travail pour l'évaluation juridique (juriste) prévue au plan v2, M
 | Coordonnées GPS du signalement | Localisation du foyer sanitaire | Consentement | Idem |
 | Notes / photo (URL) | Description de l'observation | Consentement | Idem |
 | Email + mot de passe (comptes P1, à venir) | Authentification | Exécution du contrat (CGU) | Mot de passe : hash scrypt, jamais en clair |
-| Jeton de session | Maintien de la connexion | Contrat | 30 jours, renouvelable |
+| Jeton de session (cookie `HttpOnly` ou Bearer API) | Maintien de la connexion | Contrat | 30 jours, révocation possible |
 
 Droits des personnes : accès, rectification, effacement, portabilité, opposition —
 via l'endpoint de compte (`DELETE /api/me`, à compléter avec P1) ou contact vie privée.
@@ -19,7 +19,7 @@ Aucune donnée n'est vendue ni cédée à des tiers (règle de réciprocité du 
 ## 2. Licences
 
 - **Code** : MIT (`LICENSE`).
-- **Données contribuées (signalements)** : ODbL 1.0, export public `/api/export.geojson`.
+- **Données contribuées (signalements)** : ODbL 1.0, export public `/api/export.geojson` limité aux signalements confirmés, sans notes ni nom de contributeur.
 - **Sources tierces** (créditées dans `js/data-sources.js` et le README) :
   ISRIC SoilGrids CC-BY 4.0 ; GBIF CC-BY 4.0 ; INPN/SINP Licence Ouverte ;
   IGN & RPG Licence Ouverte 2.0 (Etalab) ; fonds OSM ODbL, OpenTopoMap CC-BY-SA.

@@ -29,6 +29,20 @@ document.addEventListener("DOMContentLoaded", () => {
     center: { lat: DEFAULT_CENTER.lat, lng: DEFAULT_CENTER.lng }
   };
 
+  function escapeHtml(value) {
+    return String(value ?? "").replace(/[&<>"']/g, (character) => ({
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      "\"": "&quot;",
+      "'": "&#39;"
+    })[character]);
+  }
+
+  function safePhotoUrl(value) {
+    return typeof value === "string" && /^\/uploads\/[a-f0-9]+\.(png|jpg|webp|gif)$/.test(value) ? value : "";
+  }
+
   // Client-side report status vocabulary: "pending_moderation" and "confirmed" come
   // from the server (server/store.js REPORT_STATUSES); "local" marks an offline-only
   // submission kept in the outbreak engine until the API is reachable again.
@@ -48,11 +62,8 @@ document.addEventListener("DOMContentLoaded", () => {
   async function loadReportsFromApi() {
     try {
       const b = map.getBounds();
-      const bbox = `${b.getWest().toFixed(3)},${b.getSouth().toFixed(3)},${b.getEast().toFixed(3)},${b.getNorth().toFixed(3)}`;
-      // Public map shows live + moderated reports only (rejected ones stay out of the viewport).
-      const res = await fetch(`/api/reports?bbox=${bbox}&status=pending_moderation,confirmed`);
-      if (!res.ok) throw new Error("api");
-      const data = await res.json();
+      const bbox = [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()].map((value) => value.toFixed(3));
+      const data = await ApiClient.fetchReports(bbox, "confirmed");
       const apiReports = (data.reports || []).map(r => ({
         id: r.id, disease: r.bioaggressor,
         diseaseName: outbreakEngine.getDiseaseDisplayName(r.bioaggressor), // needed by popups + feed
@@ -60,7 +71,7 @@ document.addEventListener("DOMContentLoaded", () => {
         reporter: r.reporter.displayName, reporterRole: r.reporter.role,
         lat: r.location.lat, lng: r.location.lng,
         date: new Date(r.observedAt).toLocaleString("fr-FR"),
-        notes: r.notes || "", status: r.status, photoUrl: r.photoUrl || null
+        notes: r.notes || "", status: r.status, photoUrl: safePhotoUrl(r.photoUrl)
       }));
       // Merge instead of replace: keep locally submitted reports the API does not
       // (yet) return, so offline submissions survive a viewport reload.
@@ -323,7 +334,7 @@ document.addEventListener("DOMContentLoaded", () => {
         } catch { historyRows = `<tr><td colspan="3">Historique indisponible (hors ligne).</td></tr>`; }
       }
       if (!historyRows) historyRows = `<tr><td colspan="3">Aucun historique disponible.</td></tr>`;
-      const reportsRows = (p.recentReports || []).map(r => `<tr><td>${new Date(r.observedAt).toLocaleDateString("fr-FR")}</td><td>${r.bioaggressor}</td><td><span class="badge-sev-${r.severity}">${r.severity}</span></td><td>${r.reporter}</td></tr>`).join("") || `<tr><td colspan="4">Aucun signalement communautaire sur cette parcelle.</td></tr>`;
+      const reportsRows = (p.recentReports || []).map(r => `<tr><td>${new Date(r.observedAt).toLocaleDateString("fr-FR")}</td><td>${escapeHtml(r.bioaggressor)}</td><td><span class="badge-sev-${r.severity}">${r.severity}</span></td><td>${escapeHtml(r.reporter)}</td></tr>`).join("") || `<tr><td colspan="4">Aucun signalement communautaire sur cette parcelle.</td></tr>`;
       sheet.innerHTML = `
         <div class="section-title-row"><h3><i data-lucide="map"></i> Fiche d'identité</h3><button class="close-modal-btn" id="closeParcelSheetBtn"><i data-lucide="x"></i></button></div>
         <div class="alert-banner-card">
@@ -553,9 +564,9 @@ document.addEventListener("DOMContentLoaded", () => {
             <div class="popup-tag" style="background:${badgeColor}22; color:${badgeColor}; border:1px solid ${badgeColor}44;">
               STATUT HYDRIQUE DES SOLS • OPEN-METEO
             </div>
-            <h4>${station.name}</h4>
+            <h4>${escapeHtml(station.name)}</h4>
             <div style="margin: 6px 0; font-size: 0.8rem; font-weight:700; color:${badgeColor};">
-              ● ${station.statusLabel}${station.isLive ? " (live)" : ""}
+              ● ${escapeHtml(station.statusLabel)}${station.isLive ? " (live)" : ""}
             </div>
             <div class="popup-metrics" style="grid-template-columns: 1fr 1fr; gap:6px; margin: 8px 0;">
               <div style="background:rgba(15,23,42,0.6); padding:6px 8px; border-radius:4px;">
@@ -640,22 +651,22 @@ document.addEventListener("DOMContentLoaded", () => {
         <div class="popup-tag" style="background:${color}22; color:${color}; border:1px solid ${color}44;">
           NAPPE PHRÉATIQUE • HUB'EAU / BRGM (ADES) — LICENCE OUVERTE 2.0
         </div>
-        <h4>${st.name}</h4>
-        <div class="popup-sub">${st.commune ? `${st.commune}${st.departement ? ` (${st.departement})` : ""}` : ""}${st.aquifer ? ` • Aquifère : ${st.aquifer}` : ""}</div>
+        <h4>${escapeHtml(st.name)}</h4>
+        <div class="popup-sub">${st.commune ? `${escapeHtml(st.commune)}${st.departement ? ` (${escapeHtml(st.departement)})` : ""}` : ""}${st.aquifer ? ` • Aquifère : ${escapeHtml(st.aquifer)}` : ""}</div>
         ${badge}
         <div class="popup-metrics" style="grid-template-columns: 1fr 1fr; gap:6px; margin: 8px 0;">
           <div style="background:rgba(15,23,42,0.6); padding:6px 8px; border-radius:4px;">
             <span style="font-size:0.7rem; color:#94a3b8;">Dernier niveau (m NGF):</span><br>
-            <strong style="color:#38bdf8; font-size:0.95rem;">${last ? last.niveau.toFixed(2) : "—"}${last ? ` <span style="font-size:0.7rem;color:#94a3b8">${last.month}</span>` : ""}</strong>
+            <strong style="color:#38bdf8; font-size:0.95rem;">${last ? last.niveau.toFixed(2) : "—"}${last ? ` <span style="font-size:0.7rem;color:#94a3b8">${escapeHtml(last.month)}</span>` : ""}</strong>
           </div>
           <div style="background:rgba(15,23,42,0.6); padding:6px 8px; border-radius:4px;">
             <span style="font-size:0.7rem; color:#94a3b8;">Profondeur / Altitude:</span><br>
-            <strong style="color:#cbd5e1; font-size:0.9rem;">${st.profondeur != null ? `${st.profondeur} m` : "—"}${st.altitude != null ? ` • ${st.altitude} m NGF` : ""}</strong>
+            <strong style="color:#cbd5e1; font-size:0.9rem;">${st.profondeur != null ? `${escapeHtml(st.profondeur)} m` : "—"}${st.altitude != null ? ` • ${escapeHtml(st.altitude)} m NGF` : ""}</strong>
           </div>
         </div>
         ${nappeSparkline(st.monthly)}
         <div style="font-size:0.72rem; color:#94a3b8; margin-top:6px;">
-          Code BSS : <code>${st.codeBss}</code>${st.nbMesures != null ? ` • ${st.nbMesures} mesures` : ""}${st.dateFinMesure ? ` • à jour au ${st.dateFinMesure}` : ""} •
+          Code BSS : <code>${escapeHtml(st.codeBss)}</code>${st.nbMesures != null ? ` • ${escapeHtml(st.nbMesures)} mesures` : ""}${st.dateFinMesure ? ` • à jour au ${escapeHtml(st.dateFinMesure)}` : ""} •
           <a href="https://ades.eaufrance.fr/Fiche/PtEau?CodeSandre=${encodeURIComponent(st.codeBss)}" target="_blank" rel="noopener" style="color:#38bdf8;">Fiche ADES</a>
         </div>
       </div>
@@ -686,6 +697,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!state.layers.disease) return;
 
     summary.allReports.forEach(report => {
+      const photoUrl = safePhotoUrl(report.photoUrl);
       // Filter checkboxes
       if (report.disease === 'mildew' && !state.diseaseFilter.mildew) return;
       if (report.disease === 'rust' && !state.diseaseFilter.rust) return;
@@ -720,19 +732,19 @@ document.addEventListener("DOMContentLoaded", () => {
       marker.bindPopup(`
         <div class="map-popup">
           <div class="popup-tag danger-tag">SIGNALEMENT CITOYEN • OPEN DATA PARTICIPATIF</div>
-          <h4>${report.diseaseName}</h4>
+          <h4>${escapeHtml(report.diseaseName)}</h4>
           <div class="popup-distance-badge">
             <i data-lucide="navigation"></i> À ${report.calculatedDistanceKm} km de votre zone
           </div>
           <div class="popup-metrics">
-            <div><strong>Culture affectée :</strong> ${report.crop}</div>
+            <div><strong>Culture affectée :</strong> ${escapeHtml(report.crop)}</div>
             <div><strong>Sévérité :</strong> <span class="badge-sev-${report.severity}">${report.severity.toUpperCase()}</span></div>
-            <div><strong>Observateur :</strong> ${report.reporter}</div>
-            <div><strong>Date :</strong> ${report.date}</div>
+            <div><strong>Observateur :</strong> ${escapeHtml(report.reporter)}</div>
+            <div><strong>Date :</strong> ${escapeHtml(report.date)}</div>
             <div><strong>Modération :</strong> ${REPORT_STATUS_BADGE[report.status] || REPORT_STATUS_BADGE.pending_moderation}</div>
           </div>
-          ${report.photoUrl ? `<div style="margin-top:6px"><img src="${report.photoUrl}" alt="photo du signalement" style="max-width:220px; border-radius:6px; border:1px solid #334155" /></div>` : ""}
-          <div class="popup-notes">"${report.notes}"</div>
+          ${photoUrl ? `<div style="margin-top:6px"><img src="${photoUrl}" alt="photo du signalement" style="max-width:220px; border-radius:6px; border:1px solid #334155" /></div>` : ""}
+          <div class="popup-notes">"${escapeHtml(report.notes)}"</div>
         </div>
       `);
 
@@ -787,11 +799,11 @@ document.addEventListener("DOMContentLoaded", () => {
         div.className = "feed-item";
         div.innerHTML = `
           <div class="feed-item-header">
-            <span class="feed-item-disease">${icon} ${item.diseaseName.split('(')[0]}</span>
-            <span class="feed-item-time">${item.date}</span>
+            <span class="feed-item-disease">${icon} ${escapeHtml(item.diseaseName.split('(')[0])}</span>
+            <span class="feed-item-time">${escapeHtml(item.date)}</span>
           </div>
           <div class="feed-item-meta">
-            ${item.crop} • <strong>${item.calculatedDistanceKm} km</strong>
+            ${escapeHtml(item.crop)} • <strong>${item.calculatedDistanceKm} km</strong>
           </div>
         `;
         div.addEventListener("click", () => {
@@ -1040,7 +1052,7 @@ document.addEventListener("DOMContentLoaded", () => {
       results.forEach(res => {
         const item = document.createElement("div");
         item.className = "search-dropdown-item";
-        item.innerHTML = `<i data-lucide="map-pin"></i> <span><strong>${res.label}</strong> <small style="color:#94a3b8">(${res.context})</small></span>`;
+        item.innerHTML = `<i data-lucide="map-pin"></i> <span><strong>${escapeHtml(res.label)}</strong> <small style="color:#94a3b8">(${escapeHtml(res.context)})</small></span>`;
         item.addEventListener("click", () => {
           map.flyTo([res.lat, res.lng], 13, { duration: 1.5 });
           outbreakEngine.setCenter(res.lat, res.lng);
@@ -1308,6 +1320,7 @@ document.addEventListener("DOMContentLoaded", () => {
     };
 
     let persisted = false;
+    let clientId = null;
     try {
       const saved = await ApiClient.submitReport(observation);
       persisted = true;
@@ -1319,11 +1332,17 @@ document.addEventListener("DOMContentLoaded", () => {
         releaseSubmit();
         return;
       }
-      console.warn("API unreachable, keeping report locally (mock mode):", err.message);
+      if (err.code !== "NETWORK_ERROR") {
+        const retry = err.status === 429 && err.retryAfterSeconds ? ` Réessaie dans ${err.retryAfterSeconds} s.` : "";
+        showToast(`Signalement non enregistré : ${err.message}${retry}`, "error");
+        releaseSubmit();
+        return;
+      }
+      clientId = ApiClient.enqueueReport(observation);
     }
 
     const newReport = outbreakEngine.addReport({
-      id: observation.id,
+      id: observation.id || clientId,
       disease,
       severity,
       crop,
@@ -1342,8 +1361,8 @@ document.addEventListener("DOMContentLoaded", () => {
     // Fly smoothly to new report and open popup
     map.flyTo([lat, lng], 13);
     showToast(persisted
-      ? `Signalement enregistré (en attente de modération) et publié dans l'Open Data agricole. Alerte de proximité actualisée.`
-      : `Signalement enregistré localement (mode hors ligne) : l'API n'est pas joignable.`, persisted ? "success" : "info");
+      ? `Signalement enregistré (en attente de modération). Il sera public après validation.`
+      : `Signalement mis en file d'attente hors ligne : il sera envoyé quand la connexion reviendra.`, persisted ? "success" : "info");
     refreshLevelBadge();
     releaseSubmit();
   });
@@ -1353,7 +1372,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const container = document.getElementById("toastContainer");
     const toast = document.createElement("div");
     toast.className = `toast toast-${type}`;
-    toast.innerHTML = `<i data-lucide="check-circle-2"></i> <span>${message}</span>`;
+    toast.innerHTML = `<i data-lucide="check-circle-2"></i> <span>${escapeHtml(message)}</span>`;
     container.appendChild(toast);
     if (window.lucide) lucide.createIcons();
 
@@ -1365,12 +1384,23 @@ document.addEventListener("DOMContentLoaded", () => {
     }, 4000);
   }
 
+  window.addEventListener("oam:report-synced", (event) => {
+    outbreakEngine.reports = outbreakEngine.reports.filter((report) => report.id !== event.detail.clientId);
+    loadReportsFromApi();
+  });
+  window.addEventListener("oam:report-sync-error", (event) => {
+    showToast(`Un signalement hors ligne a été refusé : ${event.detail.error.message}`, "error");
+  });
+
   // Initial trigger to populate everything
   renderBiodiversityLayer();
   renderCropLayer();
   renderWaterLayer();
   renderNappeLayer();
   loadReportsFromApi();
+  ApiClient.syncOutbox().then((result) => {
+    if (result.synced > 0) loadReportsFromApi();
+  }).catch(() => {});
   outbreakEngine.notify();
   // Initial soil inspector availability check
   updateSoilInspectorAvailability(DEFAULT_CENTER.lat, DEFAULT_CENTER.lng);

@@ -3,11 +3,11 @@
  *
  * Endpoints:
  *   GET  /api/health
- *   GET  /api/reports?bbox=minLng,minLat,maxLng,maxLat&status=pending_moderation,confirmed
+ *   GET  /api/reports?bbox=minLng,minLat,maxLng,maxLat&status=confirmed
  *   POST /api/reports          (validated against schema/observation.schema.json;
  *                               anonymous reports are rejected with 422; rate-limited
  *                               per IP and per reporter display name; 409 on duplicate)
- *   PATCH  /api/reports/:id    (moderator/admin only, Bearer token; status confirmed|rejected|pending_moderation)
+ *   PATCH  /api/reports/:id    (moderator/admin only, cookie or Bearer; status confirmed|rejected|pending_moderation)
  *   DELETE /api/reports/:id    (moderator/admin, or the authenticated owner of the report)
  *   GET  /api/moderation/queue (moderator/admin only: pending_moderation reports)
  *   POST /api/uploads/photo    (rate-limited image upload for report evidence, <= 2 Mo)
@@ -57,7 +57,12 @@ const PROXY_TARGETS = {
 const PROXY_CACHE_TTL_MS = 10 * 60 * 1000;
 const proxyCache = new Map();
 
-const UPLOADS_DIR = path.join(ROOT, "data", "uploads");
+const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(ROOT, "data");
+const UPLOADS_DIR = process.env.UPLOADS_DIR ? path.resolve(process.env.UPLOADS_DIR) : path.join(DATA_DIR, "uploads");
+const SESSION_COOKIE = "oam_session";
+const SESSION_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
+const PUBLIC_FILES = new Set(["/index.html", "/sw.js", "/manifest.webmanifest"]);
+const PUBLIC_PREFIXES = ["/css/", "/js/"];
 
 const UPLOAD_MIME = {
   "image/png": ".png",
@@ -71,7 +76,8 @@ const UPLOAD_MAX_BYTES = 2 * 1024 * 1024; // 2 Mo decoded
 const DEFAULT_RATE_LIMITS = {
   reportsPerIp: { windowMs: 10 * 60 * 1000, max: 20 },
   reportsPerReporter: { windowMs: 10 * 60 * 1000, max: 10 },
-  uploadsPerIp: { windowMs: 10 * 60 * 1000, max: 10 }
+  uploadsPerIp: { windowMs: 10 * 60 * 1000, max: 10 },
+  authPerIp: { windowMs: 10 * 60 * 1000, max: 10 }
 };
 
 /** Sliding-window rate limiter. Returns {allowed, retryAfterSeconds}. */
@@ -94,7 +100,7 @@ function createRateLimiter({ windowMs, max }) {
 }
 
 function clientIp(req) {
-  const fwd = req.headers["x-forwarded-for"];
+  const fwd = process.env.TRUST_PROXY === "true" ? req.headers["x-forwarded-for"] : null;
   return (fwd ? String(fwd).split(",")[0].trim() : req.socket.remoteAddress) || "unknown";
 }
 
@@ -102,13 +108,85 @@ function isModerator(user) {
   return !!user && (user.role === "admin" || user.role === "moderator");
 }
 
-function sendJson(res, status, body) {
-  const payload = JSON.stringify(body);
+function sendJson(res, status, body, headers = {}) {
+  const payload = status === 204 ? "" : JSON.stringify(body);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store"
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+    ...headers
   });
   res.end(payload);
+}
+
+function parseCookies(req) {
+  const cookies = {};
+  for (const part of String(req.headers.cookie || "").split(";")) {
+    const index = part.indexOf("=");
+    if (index < 0) continue;
+    const key = part.slice(0, index).trim();
+    const value = part.slice(index + 1).trim();
+    if (key) {
+      try { cookies[key] = decodeURIComponent(value); } catch { cookies[key] = value; }
+    }
+  }
+  return cookies;
+}
+
+function requestToken(req) {
+  const authorization = req.headers.authorization || "";
+  if (authorization.startsWith("Bearer ")) return authorization.slice(7);
+  return parseCookies(req)[SESSION_COOKIE] || null;
+}
+
+function setSessionCookie(req, res, token) {
+  const secure = process.env.NODE_ENV === "production" || req.headers["x-forwarded-proto"] === "https";
+  res.setHeader(
+    "Set-Cookie",
+    `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_MAX_AGE_SECONDS}${secure ? "; Secure" : ""}`
+  );
+}
+
+function clearSessionCookie(req, res) {
+  const secure = process.env.NODE_ENV === "production" || req.headers["x-forwarded-proto"] === "https";
+  res.setHeader(
+    "Set-Cookie",
+    `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure ? "; Secure" : ""}`
+  );
+}
+
+function hasValidRequestOrigin(req) {
+  if (req.method === "GET" || req.method === "HEAD") return true;
+  const authorization = req.headers.authorization || "";
+  if (authorization.startsWith("Bearer ")) return true;
+  if (!parseCookies(req)[SESSION_COOKIE]) return true;
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    return new URL(origin).host === req.headers.host;
+  } catch {
+    return false;
+  }
+}
+
+function isPathInside(parent, candidate) {
+  const relative = path.relative(parent, candidate);
+  return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
+}
+
+function detectImageMime(buffer) {
+  if (buffer.length >= 8 && buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
+    return "image/png";
+  }
+  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return "image/jpeg";
+  if (buffer.length >= 12 && buffer.subarray(0, 4).toString("ascii") === "RIFF" && buffer.subarray(8, 12).toString("ascii") === "WEBP") {
+    return "image/webp";
+  }
+  const header = buffer.subarray(0, 6).toString("ascii");
+  if (header === "GIF87a" || header === "GIF89a") return "image/gif";
+  return null;
 }
 
 function readBody(req, limit = 64 * 1024) {
@@ -164,19 +242,26 @@ function polygonCentroid(geometry) {
   return n ? [sx / n, sy / n] : null;
 }
 
-function createServer({ store, schema, rateLimits } = {}) {
+function createServer({ store, schema, rateLimits, admin } = {}) {
   const reportStore = store || new ReportStore();
   const observationSchema = schema || loadSchema();
   const auth = new AuthService(reportStore);
+  const bootstrapAdmin = admin || (process.env.ADMIN_EMAIL && process.env.ADMIN_PASSWORD
+    ? {
+        email: process.env.ADMIN_EMAIL,
+        password: process.env.ADMIN_PASSWORD,
+        displayName: process.env.ADMIN_DISPLAY_NAME || "Administrateur"
+      }
+    : null);
+  if (bootstrapAdmin) auth.bootstrapAdmin(bootstrapAdmin);
   const limits = { ...DEFAULT_RATE_LIMITS, ...(rateLimits || {}) };
   const limitReportsIp = createRateLimiter(limits.reportsPerIp);
   const limitReportsName = createRateLimiter(limits.reportsPerReporter);
   const limitUploadsIp = createRateLimiter(limits.uploadsPerIp);
+  const limitAuthIp = createRateLimiter(limits.authPerIp);
 
-  function bearerUser(req) {
-    const h = req.headers["authorization"] || "";
-    const token = h.startsWith("Bearer ") ? h.slice(7) : null;
-    return token ? auth.userFromToken(token) : null;
+  function requestUser(req) {
+    return auth.userFromToken(requestToken(req));
   }
 
   return http.createServer(async (req, res) => {
@@ -184,6 +269,10 @@ function createServer({ store, schema, rateLimits } = {}) {
     const pathname = url.pathname;
 
     try {
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader("Referrer-Policy", "no-referrer");
+      res.setHeader("X-Frame-Options", "DENY");
+      if (!hasValidRequestOrigin(req)) return sendJson(res, 403, { error: "invalid request origin" });
       // Plan §3.5 use case 1: fiche d'identité d'une parcelle (historique + signalements + prix de référence)
       const parcelMatch = pathname.match(/^\/api\/parcels\/([^/]+)$/);
       if (parcelMatch && req.method === "GET") {
@@ -191,7 +280,7 @@ function createServer({ store, schema, rateLimits } = {}) {
         if (!parcel) return sendJson(res, 404, { error: "parcel not found" });
         const reports = reportStore.reportsForParcel(parcel).map((r) => ({
           id: r.id, bioaggressor: r.bioaggressor, severity: r.severity, crop: r.crop,
-          observedAt: r.observedAt, status: r.status, reporter: r.reporter.displayName, notes: r.notes || ""
+          observedAt: r.observedAt, status: r.status, reporter: r.reporter.displayName
         }));
         return sendJson(res, 200, {
           ...parcel,
@@ -342,13 +431,18 @@ function createServer({ store, schema, rateLimits } = {}) {
         return sendJson(res, 200, territoryBenchmark(lat, lng, reportStore.list(), reportStore.parcels, radiusKm));
       }
 
-      // P1 accounts
       if (pathname === "/api/auth/register" && req.method === "POST") {
+        const authCheck = limitAuthIp.check(clientIp(req));
+        if (!authCheck.allowed) {
+          res.setHeader("Retry-After", String(authCheck.retryAfterSeconds));
+          return sendJson(res, 429, { error: "trop d'inscriptions, réessayez plus tard", retryAfterSeconds: authCheck.retryAfterSeconds });
+        }
         let payload;
         try { payload = JSON.parse(await readBody(req)); } catch { return sendJson(res, 400, { error: "invalid JSON body" }); }
         try {
           const user = auth.register(payload.email, payload.password, payload.displayName);
           const session = auth.login(payload.email, payload.password);
+          setSessionCookie(req, res, session.token);
           return sendJson(res, 201, { user, token: session.token });
         } catch (err) {
           const status = { BAD_EMAIL: 422, WEAK_PASSWORD: 422, BAD_NAME: 422, EMAIL_TAKEN: 409 }[err.code] || 400;
@@ -357,10 +451,16 @@ function createServer({ store, schema, rateLimits } = {}) {
       }
 
       if (pathname === "/api/auth/login" && req.method === "POST") {
+        const authCheck = limitAuthIp.check(clientIp(req));
+        if (!authCheck.allowed) {
+          res.setHeader("Retry-After", String(authCheck.retryAfterSeconds));
+          return sendJson(res, 429, { error: "trop de tentatives de connexion, réessayez plus tard", retryAfterSeconds: authCheck.retryAfterSeconds });
+        }
         let payload;
         try { payload = JSON.parse(await readBody(req)); } catch { return sendJson(res, 400, { error: "invalid JSON body" }); }
         try {
           const session = auth.login(payload.email, payload.password);
+          setSessionCookie(req, res, session.token);
           return sendJson(res, 200, session);
         } catch (err) {
           return sendJson(res, 401, { error: "invalid credentials" });
@@ -368,13 +468,13 @@ function createServer({ store, schema, rateLimits } = {}) {
       }
 
       if (pathname === "/api/auth/logout" && req.method === "POST") {
-        const h = req.headers["authorization"] || "";
-        if (h.startsWith("Bearer ")) auth.logout(h.slice(7));
+        auth.logout(requestToken(req));
+        clearSessionCookie(req, res);
         return sendJson(res, 204, {});
       }
 
       if (pathname === "/api/me" && req.method === "GET") {
-        const user = bearerUser(req);
+        const user = requestUser(req);
         if (!user) return sendJson(res, 401, { error: "not authenticated" });
         return sendJson(res, 200, { user: auth.publicUser(user) });
       }
@@ -388,7 +488,7 @@ function createServer({ store, schema, rateLimits } = {}) {
       // P6: full open data export of community reports (ODbL), GeoJSON FeatureCollection
       if (pathname === "/api/export.geojson" && req.method === "GET") {
         const features = reportStore.list()
-          .filter((r) => r.origin === "community")
+          .filter((r) => r.origin === "community" && r.status === "confirmed")
           .map((r) => ({
             type: "Feature",
             id: r.id,
@@ -402,16 +502,17 @@ function createServer({ store, schema, rateLimits } = {}) {
               observedAt: r.observedAt,
               submittedAt: r.submittedAt,
               status: r.status,
-              notes: r.notes || "",
               reporterRole: r.reporter.role,
-              reporter: r.reporter.displayName,
               license: "ODbL-1.0"
             }
           }));
         res.writeHead(200, {
           "Content-Type": "application/geo+json; charset=utf-8",
           "Content-Disposition": 'attachment; filename="openagrimap-reports.geojson"',
-          "Cache-Control": "no-store"
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+          "Referrer-Policy": "no-referrer",
+          "X-Frame-Options": "DENY"
         });
         return res.end(JSON.stringify({
           type: "FeatureCollection",
@@ -431,20 +532,32 @@ function createServer({ store, schema, rateLimits } = {}) {
         const bbox = url.searchParams.get("bbox");
         if (bbox) {
           const parts = bbox.split(",").map(Number);
-          if (parts.length === 4 && parts.every((n) => !Number.isNaN(n))) {
-            const [minLng, minLat, maxLng, maxLat] = parts;
-            reports = reports.filter((r) =>
-              r.location.lng >= minLng && r.location.lng <= maxLng &&
-              r.location.lat >= minLat && r.location.lat <= maxLat
-            );
+          if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) {
+            return sendJson(res, 422, { error: "bbox=minLng,minLat,maxLng,maxLat required" });
           }
+          const [minLng, minLat, maxLng, maxLat] = parts;
+          reports = reports.filter((r) =>
+            r.location.lng >= minLng && r.location.lng <= maxLng &&
+            r.location.lat >= minLat && r.location.lat <= maxLat
+          );
         }
-        // status=pending_moderation,confirmed,... ("all" = no filter; default = everything stored)
         const statusParam = url.searchParams.get("status");
-        if (statusParam && statusParam !== "all") {
-          const wanted = new Set(statusParam.split(",").map((s) => s.trim()).filter(Boolean));
-          reports = reports.filter((r) => wanted.has(r.status));
+        const wanted = statusParam && statusParam !== "all"
+          ? new Set(statusParam.split(",").map((s) => s.trim()).filter(Boolean))
+          : new Set(["confirmed"]);
+        if ([...wanted].some((status) => !["pending_moderation", "confirmed", "rejected"].includes(status))) {
+          return sendJson(res, 422, { error: "invalid status filter" });
         }
+        const moderator = isModerator(requestUser(req));
+        if ((statusParam === "all" || [...wanted].some((status) => status !== "confirmed")) && !moderator) {
+          return sendJson(res, 403, { error: "moderator or admin role required" });
+        }
+        if (statusParam !== "all") reports = reports.filter((r) => wanted.has(r.status));
+        reports = reports.map((r) => {
+          const publicRecord = { ...r };
+          delete publicRecord.userId;
+          return publicRecord;
+        });
         return sendJson(res, 200, { count: reports.length, reports });
       }
 
@@ -469,15 +582,19 @@ function createServer({ store, schema, rateLimits } = {}) {
         if (buf.length === 0 || buf.length > UPLOAD_MAX_BYTES) {
           return sendJson(res, 422, { error: `image must be between 1 byte and ${UPLOAD_MAX_BYTES} bytes decoded` });
         }
+        const detectedMime = detectImageMime(buf);
+        if (!detectedMime || detectedMime !== m[1]) {
+          return sendJson(res, 422, { error: "image content does not match its declared type" });
+        }
         fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-        const file = `${crypto.randomBytes(12).toString("hex")}${UPLOAD_MIME[m[1]]}`;
+        const file = `${crypto.randomBytes(12).toString("hex")}${UPLOAD_MIME[detectedMime]}`;
         fs.writeFileSync(path.join(UPLOADS_DIR, file), buf);
         return sendJson(res, 201, { url: `/uploads/${file}`, bytes: buf.length });
       }
 
       // Moderation queue (moderator/admin): GET /api/moderation/queue
       if (pathname === "/api/moderation/queue" && req.method === "GET") {
-        const user = bearerUser(req);
+        const user = requestUser(req);
         if (!user) return sendJson(res, 401, { error: "authentication required" });
         if (!isModerator(user)) return sendJson(res, 403, { error: "moderator or admin role required" });
         const pending = reportStore.pendingModeration();
@@ -515,9 +632,13 @@ function createServer({ store, schema, rateLimits } = {}) {
           });
         }
 
+        if (payload.photoUrl && !/^\/uploads\/[a-f0-9]+\.(png|jpg|webp|gif)$/.test(payload.photoUrl)) {
+          return sendJson(res, 422, { error: "photoUrl must be a server-uploaded image URL" });
+        }
+
         let record;
         try {
-          record = reportStore.add(payload, bearerUser(req));
+          record = reportStore.add(payload, requestUser(req));
         } catch (err) {
           if (err.code === "DUPLICATE") {
             return sendJson(res, 409, {
@@ -534,7 +655,7 @@ function createServer({ store, schema, rateLimits } = {}) {
       // Moderator/admin only (Bearer token) — an open endpoint must not let anyone confirm/reject.
       const moderationMatch = pathname.match(/^\/api\/reports\/([^/]+)$/);
       if (moderationMatch && req.method === "PATCH") {
-        const user = bearerUser(req);
+        const user = requestUser(req);
         if (!user) return sendJson(res, 401, { error: "authentication required" });
         if (!isModerator(user)) return sendJson(res, 403, { error: "moderator or admin role required" });
         let payload;
@@ -548,6 +669,7 @@ function createServer({ store, schema, rateLimits } = {}) {
           record = reportStore.setStatus(moderationMatch[1], payload.status);
         } catch (err) {
           if (err.code === "BAD_STATUS") return sendJson(res, 422, { error: err.message });
+          if (err.code === "BAD_TRANSITION") return sendJson(res, 409, { error: err.message });
           throw err;
         }
         if (!record) return sendJson(res, 404, { error: "report not found" });
@@ -556,7 +678,7 @@ function createServer({ store, schema, rateLimits } = {}) {
 
       // DELETE /api/reports/:id — moderator/admin, or the authenticated owner of the report
       if (moderationMatch && req.method === "DELETE") {
-        const user = bearerUser(req);
+        const user = requestUser(req);
         if (!user) return sendJson(res, 401, { error: "authentication required" });
         const existing = reportStore.get(moderationMatch[1]);
         if (!existing) return sendJson(res, 404, { error: "report not found" });
@@ -612,23 +734,24 @@ function createServer({ store, schema, rateLimits } = {}) {
 
       // Uploaded report photos: GET /uploads/<file>
       if (req.method === "GET" && pathname.startsWith("/uploads/")) {
-        const filePath = path.normalize(path.join(UPLOADS_DIR, pathname.slice("/uploads/".length)));
-        if (!filePath.startsWith(UPLOADS_DIR)) return sendJson(res, 403, { error: "forbidden" });
+        const filePath = path.resolve(UPLOADS_DIR, pathname.slice("/uploads/".length));
+        if (!isPathInside(UPLOADS_DIR, filePath)) return sendJson(res, 403, { error: "forbidden" });
         if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return sendJson(res, 404, { error: "not found" });
         const ext = path.extname(filePath).toLowerCase();
         res.writeHead(200, {
           "Content-Type": Object.keys(UPLOAD_MIME).find((k) => UPLOAD_MIME[k] === ext) || "application/octet-stream",
-          "Cache-Control": "public, max-age=86400"
+          "Cache-Control": "public, max-age=86400",
+          "X-Content-Type-Options": "nosniff"
         });
         return fs.createReadStream(filePath).pipe(res);
       }
 
       if (req.method === "GET" && !pathname.startsWith("/api/")) {
-        let filePath = path.normalize(path.join(ROOT, pathname === "/" ? "index.html" : pathname));
-        if (!filePath.startsWith(ROOT)) return sendJson(res, 403, { error: "forbidden" });
-        if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
-          filePath = path.join(ROOT, "index.html");
-        }
+        const allowed = pathname === "/" || PUBLIC_FILES.has(pathname) || PUBLIC_PREFIXES.some((prefix) => pathname.startsWith(prefix));
+        if (!allowed) return sendJson(res, 404, { error: "not found" });
+        const filePath = path.resolve(ROOT, pathname === "/" ? "index.html" : pathname.slice(1));
+        if (!isPathInside(ROOT, filePath)) return sendJson(res, 403, { error: "forbidden" });
+        if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) return sendJson(res, 404, { error: "not found" });
         const ext = path.extname(filePath).toLowerCase();
         res.writeHead(200, { "Content-Type": MIME[ext] || "application/octet-stream" });
         return fs.createReadStream(filePath).pipe(res);

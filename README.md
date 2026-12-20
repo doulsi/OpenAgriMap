@@ -51,7 +51,7 @@ npm test           # tests de l'API (node --test)
 
 L'API (`server/server.js`, zéro dépendance) expose :
 
-- `GET /api/reports` — liste des signalements (filtre `?bbox=minLng,minLat,maxLng,maxLat`)
+- `GET /api/reports` — liste des signalements **confirmés** (filtre `?bbox=minLng,minLat,maxLng,maxLat`) ; les statuts en attente ou `all` sont réservés aux modérateurs
 - `POST /api/reports` — enregistre un signalement validé contre
   [`schema/observation.schema.json`](schema/observation.schema.json)
   (culture, variété, bioagresseur, stade, notes, GPS, date, nom d'affichage ;
@@ -61,10 +61,10 @@ L'API (`server/server.js`, zéro dépendance) expose :
   aux limites de débit
 - `PATCH /api/reports/:id` — modération (statut `pending_moderation` / `confirmed` / `rejected`)
 - `GET /api/reporters/:name/reputation` — score de réputation + niveau de gamification
-- `GET /api/export.geojson` — **export open data** des signalements communautaires (GeoJSON, ODbL)
+- `GET /api/export.geojson` — **export open data** des signalements confirmés (GeoJSON, ODbL), sans notes ni nom de contributeur
 - `GET /api/openapi.json` — **documentation publique de l'API** (OpenAPI 3, voir `docs/openapi.json`)
-- `POST /api/auth/register` / `POST /api/auth/login` / `POST /api/auth/logout` — comptes (mot de passe hashé en scrypt, jeton de session 30 j)
-- `GET /api/me` — profil du compte connecté (`Authorization: Bearer <token>`) ; un signalement soumis en étant connecté est lié au compte (`userId`)
+- `POST /api/auth/register` / `POST /api/auth/login` / `POST /api/auth/logout` — comptes (mot de passe hashé en scrypt, session cookie `HttpOnly` de 30 j ; API Bearer compatible)
+- `GET /api/me` — profil du compte connecté via le cookie de session ou `Authorization: Bearer <token>` ; un signalement soumis en étant connecté est lié au compte (`userId`)
 - `GET /api/parcels/:id` — **fiche d'identité de parcelle** (assolement, culture en cours, signalements contenus) — cas d'usage 1 du plan §3.5
 - `GET /api/neighborhood?lat&lng&radiusKm` — **voisinage à risque** (§3.2-3) : foyers de pulvérisation, ruchers < 3 km, élevages proches
 - `GET /api/rpg/history?lat&lng&years=2020..2024` — **historique cultural réel multi-millésimes** d'une parcelle (ApiCarto RPG, codes culture traduits)
@@ -75,6 +75,10 @@ de 250 m et 24 h) sont refusés (409).
 
 La persistance par défaut est un fichier JSON (`data/reports.json`, gitignoré) ;
 le schéma cible PostgreSQL/PostGIS est dans [`server/schema.sql`](server/schema.sql).
+`DATA_FILE`, `DATA_DIR` et `UPLOADS_DIR` permettent de placer les données sur un
+volume persistant. Pour initialiser un administrateur sans inscription publique,
+définir `ADMIN_EMAIL` et `ADMIN_PASSWORD` au démarrage ; les comptes publics sont
+toujours des contributeurs. Voir [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
 
 ## 🌾 Parcelles : de quelques-unes à toute la France
 
@@ -87,9 +91,9 @@ le schéma cible PostgreSQL/PostGIS est dans [`server/schema.sql`](server/schema
 
 Servie via `npm start`, l'app est **installable** (manifest + service worker `sw.js`) :
 l'icône 🌾 apparaît dans « Ajouter à l'écran d'accueil » (Android) / « Sur l'écran d'accueil » (iOS).
-Hors ligne, le shell de l'app reste disponible (cache) et les appels API retombent sur le cache.
-Le bouton **Position actuelle** du formulaire utilise le GPS du téléphone (`navigator.geolocation`),
-et un champ **photo** permet de joindre une image (aperçu local ; l'upload réel arrive avec les comptes P1).
+Hors ligne, le shell de l'app reste disponible (cache) et les signalements sont mis en file d'attente locale pour synchronisation.
+Les réponses API privées ne sont pas mises en cache. Le bouton **Position actuelle** du formulaire utilise le GPS du téléphone (`navigator.geolocation`),
+et un champ **photo** permet de joindre une image validée par le serveur.
 
 ## 🎮 Gamification (P5)
 
@@ -99,7 +103,7 @@ Le badge de niveau s'affiche en direct dans le formulaire de signalement (`GET /
 ## 🧪 Tester
 
 ```bash
-npm test          # 30 tests node --test (aucun accès réseau requis)
+npm test          # 37 tests node --test (aucun accès réseau requis)
 npm start         # puis ouvrir http://127.0.0.1:8080
 ```
 
@@ -110,7 +114,7 @@ Vérifications manuelles rapides :
 4. Ouvrir `http://127.0.0.1:8080/api/reports` dans le navigateur → liste JSON des signalements.
 5. `http://127.0.0.1:8080/api/export.geojson` → export GeoJSON ODbL (téléchargeable).
 6. `http://127.0.0.1:8080/api/openapi.json` → spec OpenAPI (lisible aussi dans un Swagger UI).
-7. Créer un compte via l'API (POST `/api/auth/register` avec `{email, password, displayName}`) → récupérer le `token`, puis GET `/api/me` avec `Authorization: Bearer <token>`.
+7. Créer un compte via l'API (POST `/api/auth/register` avec `{email, password, displayName}`) → le cookie de session est défini ; GET `/api/me` utilise ce cookie (ou le token Bearer pour un client API).
 8. Installer la PWA : icône « Install » dans la barre d'adresse (Chrome/Edge) après `npm start`.
 9. Activer la couche **Cultures & Parcelles** → cliquer sur une parcelle bleue → la fiche d'identité s'ouvre avec l'historique d'assolement, les signalements sur la parcelle, le voisinage à risque et le benchmark du territoire.
 10. Activer la couche **Nappes phréatiques** → les piézomètres ADES du viewport apparaissent (bordure colorée selon le niveau BRGM + flèche de tendance) → cliquer sur un point → popup avec dernier niveau (m NGF), aquifère, sparkline 24 mois et lien vers la fiche ADES.
